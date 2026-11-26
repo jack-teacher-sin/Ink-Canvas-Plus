@@ -1,16 +1,24 @@
 using System;
+using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Ink;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 //XAML 里有个 Name="Canvas" 的元素，同名成员会把 Canvas 类型遮住，所以跟别的文件一样用别名
 using WpfCanvas = System.Windows.Controls.Canvas;
+//取背景色要抓屏幕，用 System.Drawing 的这几个类型；别让它们的 Point/Size/Color 跟 WPF 的混起来
+using DrawingBitmap = System.Drawing.Bitmap;
+using DrawingCopyPixelOperation = System.Drawing.CopyPixelOperation;
+using DrawingGraphics = System.Drawing.Graphics;
+using DrawingPixelFormat = System.Drawing.Imaging.PixelFormat;
+using DrawingSize = System.Drawing.Size;
 
 namespace InkCanvasPlus
 {
     /// <summary>
-    /// 几何尺具的共享部分：尺寸常量、主题刻度色、工具栏入口与事件路由、坐标与夹取的静态助手。
+    /// 几何尺具的共享部分：尺寸常量、刻度取色（按背景抓屏反色）、工具栏入口与事件路由、坐标与夹取的静态助手。
     ///
     /// 尺具本身是实例对象（一把尺具一份自己的视觉树和状态），见 MainWindow.GeometryToolInstances.cs。
     /// 这里以前挂着“每样尺具只有一把”的单例：状态字段 + 按元素名写死的约 40 个处理器，
@@ -54,6 +62,32 @@ namespace InkCanvasPlus
         //表现就是"有一段刻度和数值都不显示，上下线和中线却还在"。取 2000（两万像素）留足余量
         private const int GeometryTickMaxPerDraw = 2000;
 
+        // ---- 刻度按背景反色的取色参数。取色就是量尺具四周那圈屏幕像素的亮度 ----
+
+        //探测点离尺身边缘多远（屏幕像素）。太近会碰到尺身边框那根线，太远采到的就不一定是
+        //尺身底下的东西了（比如贴着照片边缘时）
+        private const double GeometryTickProbeOffset = 12;
+        //每个探测点取多大一块再平均（像素）：单像素太容易被一根线、一个抗锯齿边缘带偏
+        private const int GeometryTickProbeTile = 5;
+        //一次取样最多量尺具多长的一段（像素）。尺子可以拉得比屏幕还长，可抓屏用的位图是
+        //"把这组探测点圈起来"那么大 —— 不封顶的话一把斜着放的长尺子会一次抓出十几兆的位图
+        private const double GeometryTickProbeSpan = 420;
+        //连续拖动时两次取样的最小间隔。每帧抓屏没必要，颜色也不是每帧都变；
+        //抓一次要等一个垂直同步（十几毫秒），虽然放在后台线程，也别太密
+        private const double GeometryTickProbeIntervalMs = 250;
+        //没人碰尺具时也要隔一阵复查一次：展台照片挪过来、PPT 停在别的底色上，背景都可能变。
+        //抓一次要等一个垂直同步，虽然放在后台线程，也别太密
+        private const double GeometryTickProbeIdleIntervalMs = 1500;
+        //黑白板/主题切换之后，等这一帧真的画出来再取一次样（那一刻屏幕还停在上一种背景）
+        private const double GeometryTickProbeResampleDelayMs = 80;
+        //背景亮度（0 黑 … 255 白）超过这个值就用深色刻度，否则用浅色
+        private const double GeometryTickBrightnessThreshold = 128;
+        //迟滞：亮度在分界线附近晃动时不换色，免得刻度在深/浅之间一闪一闪
+        private const double GeometryTickHysteresis = 16;
+        //抓屏连着失败这么多次就先歇一会儿，别每轮取样都去撞一次
+        private const int GeometryTickProbeFailureLimit = 3;
+        private const double GeometryTickProbeFailureCooldownMs = 5000;
+
         //尺具之间的层级：从 21 起（覆盖层自己是 20），新开的、刚碰过的排在上面
         private const int GeometryToolZIndexBase = 21;
         //量角器的定点标记单独一层，压在尺具下面、墨迹上面（和以前每个点设 19 是一回事）
@@ -88,36 +122,275 @@ namespace InkCanvasPlus
         //助画时那条预览线（还没松手的那条）。全局只有一条，谁在助画谁负责收尾
         private StrokeCollection _geometryPreviewStrokes;
 
+        //抓屏取色连着失败了几次、冷却到什么时候（见 TryCaptureScreenBrightness）
+        private int geometryTickProbeFailures;
+        private DateTime geometryTickProbeCooldownUntilUtc = DateTime.MinValue;
+        //正在按“切换前那一帧”重画刻度，这期间别取样：不然会先闪一下旧背景的颜色
+        private bool suspendGeometryTickSampling;
+        //没人碰尺具时的背景复查计时器
+        private DispatcherTimer geometryTickPaletteTimer;
+        //黑白板切换后补一次取样的标记，别排好几次
+        private bool geometryTickResampleScheduled;
+
         private void InitializeGeometryTools()
         {
             Panel.SetZIndex(GeometryToolsOverlayCanvas, 20);
         }
 
-        private Brush GeometryToolTickBrush
+        /// <summary>
+        /// 黑板显示着的时候，它的底色就是尺具底下那层背景，取它比抓屏还准、还及时。
+        /// 没显示（屏幕模式，底下是桌面/PPT）就返回 false。
+        /// </summary>
+        private bool TryGetBoardBackdropBrightness(out double brightness)
         {
-            get
+            var cover = GridBackgroundCover.Background as SolidColorBrush;
+            if (GridBackgroundCover.IsVisible && cover != null)
             {
-                return Settings.Canvas.UsingWhiteboard
-                    ? new SolidColorBrush(Color.FromRgb(55, 62, 74))
-                    : new SolidColorBrush(Color.FromRgb(238, 242, 247));
+                brightness = GetColorBrightness(cover.Color);
+                return true;
+            }
+            brightness = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// 在后台线程抓一次屏，算出这组屏幕点的平均亮度（0 黑 … 255 白）。抓不到屏（远程桌面、
+        /// 锁屏、显卡驱动不认这项操作……）返回 false。
+        ///
+        /// 为什么一下子把整组点都抓下来：BitBlt 要等一个垂直同步，一次十几毫秒、跟抓多大无关
+        /// （实测 5×5 和 600×200 都是一个帧的时间）。逐点各抓一次的话三十几个点就是一秒。
+        ///
+        /// 只量尺具四周那圈、不量尺身底下的像素，是因为尺身自己那层半透明底会把背景提亮：
+        /// 直接量尺身底下，黑板上垫一张白纸也会被量成“偏黑”，刻度就还是浅色的，照样看不清。
+        /// </summary>
+        private static bool TryCaptureScreenBrightness(IList<Point> screenPoints, out double brightness)
+        {
+            brightness = 0;
+            if (screenPoints == null || screenPoints.Count == 0) return false;
+
+            var screen = System.Windows.Forms.SystemInformation.VirtualScreen;
+            var tileSize = GeometryTickProbeTile;
+            var half = tileSize / 2;
+
+            //先把所有探测点圈进一个矩形
+            var minX = double.MaxValue;
+            var minY = double.MaxValue;
+            var maxX = double.MinValue;
+            var maxY = double.MinValue;
+            foreach (var point in screenPoints)
+            {
+                if (point.X < minX) minX = point.X;
+                if (point.Y < minY) minY = point.Y;
+                if (point.X > maxX) maxX = point.X;
+                if (point.Y > maxY) maxY = point.Y;
+            }
+
+            //贴边时把抓取范围夹进屏幕，落在外面那几个探测点跳过
+            var captureLeft = Math.Max((int)Math.Floor(minX) - half, screen.Left);
+            var captureTop = Math.Max((int)Math.Floor(minY) - half, screen.Top);
+            var captureRight = Math.Min((int)Math.Ceiling(maxX) + half + 1, screen.Right);
+            var captureBottom = Math.Min((int)Math.Ceiling(maxY) + half + 1, screen.Bottom);
+            var captureWidth = captureRight - captureLeft;
+            var captureHeight = captureBottom - captureTop;
+            if (captureWidth <= 0 || captureHeight <= 0) return false;
+
+            double sum = 0;
+            var sampled = 0;
+            try
+            {
+                using (var bitmap = new DrawingBitmap(captureWidth, captureHeight, DrawingPixelFormat.Format32bppArgb))
+                using (var graphics = DrawingGraphics.FromImage(bitmap))
+                {
+                    graphics.CopyFromScreen(captureLeft, captureTop, 0, 0,
+                        new DrawingSize(captureWidth, captureHeight), DrawingCopyPixelOperation.SourceCopy);
+                    foreach (var point in screenPoints)
+                    {
+                        var x = (int)Math.Round(point.X) - half - captureLeft;
+                        var y = (int)Math.Round(point.Y) - half - captureTop;
+                        if (x < 0 || y < 0 || x + tileSize > captureWidth || y + tileSize > captureHeight) continue;
+
+                        for (var dy = 0; dy < tileSize; dy++)
+                        {
+                            for (var dx = 0; dx < tileSize; dx++)
+                            {
+                                var color = bitmap.GetPixel(x + dx, y + dy);
+                                sum += (0.2126 * color.R) + (0.7152 * color.G) + (0.0722 * color.B);
+                                sampled++;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            //一个点都没采到也算失败：可能是窗口挪到了屏幕外，也可能是坐标和屏幕对不上
+            if (sampled == 0) return false;
+            brightness = sum / sampled;
+            return true;
+        }
+
+        /// <summary>
+        /// 同步抓一次屏（调用方就在 UI 线程上，并且知道这一下要等十几毫秒）。
+        /// 新建尺具时用它，好让第一帧就是对的颜色。
+        /// </summary>
+        private bool TryCaptureToolBackgroundBrightness(IList<Point> screenPoints, out double brightness)
+        {
+            var captured = TryCaptureScreenBrightness(screenPoints, out brightness);
+            if (captured) geometryTickProbeFailures = 0;
+            else RegisterGeometryTickProbeFailure();
+            return captured;
+        }
+
+        /// <summary>
+        /// 抓屏取色。抓屏要等一个垂直同步（十几毫秒），所以丢到后台线程去做，
+        /// 抓到以后再回 UI 线程回调 —— 书写、拖尺子一秒也不能卡。
+        /// </summary>
+        private void RequestToolBackgroundBrightness(List<Point> screenPoints, Action<bool, double> onCompleted)
+        {
+            if (screenPoints == null || screenPoints.Count == 0 ||
+                DateTime.UtcNow < geometryTickProbeCooldownUntilUtc)
+            {
+                //抓不了也照样回调，调用方不用区分同步/异步
+                try
+                {
+                    Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => onCompleted(false, 0)));
+                }
+                catch
+                {
+                    //窗口已经在关了
+                }
+                return;
+            }
+
+            var points = screenPoints;
+            System.Threading.ThreadPool.QueueUserWorkItem(state =>
+            {
+                double capturedBrightness;
+                var captured = TryCaptureScreenBrightness(points, out capturedBrightness);
+                try
+                {
+                    Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                    {
+                        if (captured) geometryTickProbeFailures = 0;
+                        else RegisterGeometryTickProbeFailure();
+                        onCompleted(captured, capturedBrightness);
+                    }));
+                }
+                catch
+                {
+                    //窗口已经在关了，调度器不再收活；这一次取样丢掉就是了
+                }
+            });
+        }
+
+        /// <summary>抓屏失败记一笔；连着失败就先冷却一阵，这期间直接走退路。</summary>
+        private void RegisterGeometryTickProbeFailure()
+        {
+            geometryTickProbeFailures++;
+            if (geometryTickProbeFailures >= GeometryTickProbeFailureLimit)
+            {
+                geometryTickProbeFailures = 0;
+                geometryTickProbeCooldownUntilUtc = DateTime.UtcNow.AddMilliseconds(GeometryTickProbeFailureCooldownMs);
             }
         }
 
-        private Brush GeometryToolSubtleTickBrush
+        /// <summary>
+        /// 一个像素都拿不到时按黑白板设置猜一个初值。只用在尺具刚造出来、还没挂到窗口上的那一遍，
+        /// 以及第一次取色就抓屏失败的时候 —— 已经有颜色以后再猜，只会把本来对的颜色猜坏。
+        /// </summary>
+        private bool TryGetFallbackBackgroundBrightness(out double brightness)
         {
-            get
-            {
-                return Settings.Canvas.UsingWhiteboard
-                    ? new SolidColorBrush(Color.FromRgb(78, 85, 98))
-                    : new SolidColorBrush(Color.FromRgb(218, 225, 235));
-            }
+            brightness = Settings.Canvas.UsingWhiteboard ? 255.0 : 0.0;
+            return true;
         }
 
-        /// <summary>黑板/白板切换、主题切换后，所有开着的尺具都重画一遍刻度。</summary>
+        /// <summary>人眼感亮度。系数就是 BT.709 那一组。</summary>
+        private static double GetColorBrightness(Color color)
+        {
+            return (0.2126 * color.R) + (0.7152 * color.G) + (0.0722 * color.B);
+        }
+
+        /// <summary>
+        /// 让所有开着的尺具重新按实际背景取一次色。没人碰尺具时由计时器定时调，所以 PPT 翻页、
+        /// 展台照片挪过来、黑板切黑白之后，不用等老师去摸尺子，刻度自己就会反色。
+        /// 取样在后台做，颜色真变了才重画刻度（见 GeometryToolInstance.OnTickPaletteSampled）。
+        /// </summary>
+        private void RefreshAllGeometryTickPalettes()
+        {
+            if (_geometryToolInstances.Count == 0) return;
+            //画布收起、窗口最小化的时候屏幕上是别的东西，那不是尺子的背景
+            if (!IsLoaded || !IsVisible || WindowState == WindowState.Minimized) return;
+            if (inkCanvas.Visibility != Visibility.Visible) return;
+
+            foreach (var instance in _geometryToolInstances.ToArray()) instance.RefreshTickPalette(true);
+        }
+
+        /// <summary>开着尺具的时候让背景复查计时器跑着，全关掉就停。</summary>
+        private void UpdateGeometryTickPaletteWatcher()
+        {
+            if (_geometryToolInstances.Count == 0)
+            {
+                if (geometryTickPaletteTimer != null) geometryTickPaletteTimer.Stop();
+                return;
+            }
+
+            if (geometryTickPaletteTimer == null)
+            {
+                //Background：别跟输入和出画抢时间，晚个几毫秒老师看不出来
+                geometryTickPaletteTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+                {
+                    Interval = TimeSpan.FromMilliseconds(GeometryTickProbeIdleIntervalMs),
+                };
+                geometryTickPaletteTimer.Tick += (sender, e) => RefreshAllGeometryTickPalettes();
+            }
+            if (!geometryTickPaletteTimer.IsEnabled) geometryTickPaletteTimer.Start();
+        }
+
+        /// <summary>
+        /// 等这一帧画出来以后补取一次样。黑白板切换、进出屏幕模式、PPT 翻页之后，底色刚改、
+        /// 屏幕上还是旧的一帧，当场抓屏会抓到上一种背景，所以等一会儿再量。
+        /// </summary>
+        private void ScheduleGeometryTickResample(double delayMs = GeometryTickProbeResampleDelayMs)
+        {
+            if (geometryTickResampleScheduled || _geometryToolInstances.Count == 0) return;
+            geometryTickResampleScheduled = true;
+            var timer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(delayMs),
+            };
+            timer.Tick += (sender, e) =>
+            {
+                timer.Stop();
+                geometryTickResampleScheduled = false;
+                RefreshAllGeometryTickPalettes();
+            };
+            timer.Start();
+        }
+
+        /// <summary>
+        /// 黑板/白板切换、主题切换、进出屏幕模式后，所有开着的尺具都重画一遍刻度并重新取色。
+        /// 刻意分两步：先用现在的颜色重画（此刻屏幕还没重画，取样会取到旧底色），
+        /// 等这一帧画出来之后再按实际背景复核一次。
+        /// </summary>
         private void RefreshGeometryToolTheme()
         {
-            foreach (var instance in _geometryToolInstances) instance.RebuildTicks();
+            suspendGeometryTickSampling = true;
+            try
+            {
+                foreach (var instance in _geometryToolInstances) instance.RebuildTicks();
+            }
+            finally
+            {
+                suspendGeometryTickSampling = false;
+            }
+            ScheduleGeometryTickResample();
         }
+
+        /// <summary>是不是正在按切换前那一帧重画刻度（这期间不许取样）。</summary>
+        private bool IsGeometryTickSamplingSuspended { get { return suspendGeometryTickSampling; } }
 
         private void GeometryToolsButton_MouseUp(object sender, MouseButtonEventArgs e)
         {

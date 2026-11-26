@@ -1558,6 +1558,8 @@ namespace InkCanvasPlus
             }
 
             UpdateWindowTitle();
+            //屏幕 ↔ 黑板/白板换的就是尺子底下那层背景，刻度墨色得跟着重新量（见 RefreshGeometryToolTheme）
+            RefreshGeometryToolTheme();
         }
 
         private void BtnSwitchTheme_Click(object sender, RoutedEventArgs e)

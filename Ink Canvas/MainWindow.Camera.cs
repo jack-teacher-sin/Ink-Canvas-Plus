@@ -236,6 +236,8 @@ namespace InkCanvasPlus
             CameraControlsOverlayCanvas.Children.Add(rec.Frame);
             rec.IsOnCanvas = true;
             ApplyCameraSnapshotTransform(rec);
+            //照片会盖在尺具底下（它压在墨迹之前，尺具又在墨迹之上）：这块背景换了，刻度得重新量
+            ScheduleGeometryTickResample();
         }
 
         /// <summary>
@@ -259,6 +261,8 @@ namespace InkCanvasPlus
             CameraSnapshotCanvas.Children.Remove(rec.Image);
             CameraControlsOverlayCanvas.Children.Remove(rec.Frame);
             rec.IsOnCanvas = false;
+            //照片下面的背景露出来了，尺具刻度得重新量
+            ScheduleGeometryTickResample();
         }
 
         #region PPT 分页
@@ -553,6 +557,8 @@ namespace InkCanvasPlus
             _cameraDragMode = CameraDragMode.None;
             _cameraDragTarget = null;
             grip.ReleaseMouseCapture();
+            //照片挪/转/缩完了，它底下（尺具四周）的背景可能已经换了一块，让刻度重新量一次
+            ScheduleGeometryTickResample();
             e.Handled = true;
         }
 

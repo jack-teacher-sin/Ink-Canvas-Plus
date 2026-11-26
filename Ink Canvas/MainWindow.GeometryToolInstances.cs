@@ -38,6 +38,15 @@ namespace InkCanvasPlus
         private GeometryToolInstance _assistInstance;
 
         // ---- 原来写在 XAML 里的字面量，现在只有这一份定义 ----
+        //刻度墨色分深浅两套：每把尺具按自己四周的实际背景挑一套（见 GeometryToolInstance.RefreshTickPalette），
+        //背景暗用浅墨、背景亮用深墨。三角尺和量角器的轮廓跟着一起换，否则那圈深灰轮廓落在黑板上几乎看不见
+        private static readonly Brush GeometryTickDarkBrush = FrozenBrush(Color.FromRgb(55, 62, 74));
+        private static readonly Brush GeometryTickDarkSubtleBrush = FrozenBrush(Color.FromRgb(78, 85, 98));
+        private static readonly Brush GeometryTickLightBrush = FrozenBrush(Color.FromRgb(238, 242, 247));
+        private static readonly Brush GeometryTickLightSubtleBrush = FrozenBrush(Color.FromRgb(218, 225, 235));
+        private static readonly Brush GeometryToolOutlineDarkBrush = FrozenBrush(Color.FromRgb(0x4E, 0x55, 0x62));
+        private static readonly Brush GeometryToolOutlineLightBrush = FrozenBrush(Color.FromRgb(0xD7, 0xDE, 0xE8));
+
         private static readonly Brush GeometryRulerShellStrokeBrush = FrozenBrush(Color.FromArgb(0xA6, 0x1F, 0x2A, 0x40));
         private static readonly Brush GeometryRulerShellFillBrush = FrozenBrush(Color.FromArgb(0x26, 0xE8, 0xE8, 0xE8));
         private static readonly Brush GeometryRulerBarBrush = FrozenBrush(Color.FromArgb(0xFF, 0x4A, 0x4A, 0x4A));
@@ -48,7 +57,6 @@ namespace InkCanvasPlus
         private static readonly Brush GeometryPivotDotFillBrush = FrozenBrush(Color.FromArgb(0xFF, 0xD3, 0x4A, 0x4A));
         private static readonly Brush GeometryPivotDotStrokeBrush = FrozenBrush(Color.FromArgb(0xFF, 0x8A, 0x20, 0x20));
         private static readonly Brush GeometryTriangleFillBrush = FrozenBrush(Color.FromArgb(0x1A, 0x00, 0x00, 0x00));
-        private static readonly Brush GeometryToolOutlineBrush = FrozenBrush(Color.FromArgb(0xFF, 0x4E, 0x55, 0x62));
         private static readonly Brush GeometryProtractorFillBrush = FrozenBrush(Color.FromArgb(0x26, 0xD9, 0xE0, 0xEA));
         private static readonly Brush GeometryProtractorMarkBrush = FrozenBrush(Color.FromArgb(0xFF, 0x2A, 0x6A, 0xD9));
 
@@ -77,6 +85,8 @@ namespace InkCanvasPlus
             _geometryToolInstances.Add(instance);
             instance.Attach(cascade);
             RaiseGeometryTool(instance);
+            //开着尺具的时候定时复查一下背景：PPT 翻页、黑板切黑白之后刻度自己就该反色
+            UpdateGeometryTickPaletteWatcher();
             return instance;
         }
 
@@ -129,6 +139,7 @@ namespace InkCanvasPlus
             instance.Detach();
             _geometryToolInstances.Remove(instance);
             RenumberGeometryToolZOrder();
+            UpdateGeometryTickPaletteWatcher();
         }
 
         /// <summary>
@@ -225,12 +236,30 @@ namespace InkCanvasPlus
             protected Point DragOffset, LastMousePoint, PressPoint;
             protected DateTime DragPressUtc;
 
+            //刻度现在用深墨还是浅墨：按这把尺具四周的实际背景自动选，见 RefreshTickPalette
+            private bool useDarkTicks;
+            private bool hasTickPalette;
+            private DateTime tickPaletteSampleUtc = DateTime.MinValue;
+            //一次只许有一个取样在飞；回来的结果按版本号认，过期（尺具已经关了）就丢掉
+            private bool tickPaletteSamplePending;
+            private int tickPaletteSampleVersion;
+            private bool detached;
+
             protected GeometryToolInstance(MainWindow owner, GeometryToolKind kind)
             {
                 Owner = owner;
                 Kind = kind;
                 Host = new WpfCanvas { ClipToBounds = false, Width = 0, Height = 0 };
             }
+
+            /// <summary>刻度线、数值用的墨色：背景亮用深墨，背景暗用浅墨。</summary>
+            protected Brush TickBrush { get { return useDarkTicks ? GeometryTickDarkBrush : GeometryTickLightBrush; } }
+
+            /// <summary>细一号的刻度墨色（三角尺、量角器的刻度线用）。</summary>
+            protected Brush SubtleTickBrush { get { return useDarkTicks ? GeometryTickDarkSubtleBrush : GeometryTickLightSubtleBrush; } }
+
+            /// <summary>三角尺/量角器轮廓的墨色，随刻度一起反色。</summary>
+            protected Brush OutlineBrush { get { return useDarkTicks ? GeometryToolOutlineDarkBrush : GeometryToolOutlineLightBrush; } }
 
             /// <summary>旋转中心在尺具本地坐标（相对尺具左上角）里的位置。</summary>
             protected abstract Point PivotLocal { get; }
@@ -240,6 +269,131 @@ namespace InkCanvasPlus
 
             /// <summary>重建随主题 / 尺寸 / 可见区变化的刻度（子件位置和尺寸的更新也走这里）。</summary>
             internal abstract void RebuildTicks();
+
+            /// <summary>
+            /// 采背景用的探测点（尺具本体坐标，相对 Shell 左上角），由子类按自己的形状给：
+            /// 都在尺身外面一点点、沿着刻度所在的那条边，避开把柄和关闭按钮。
+            /// </summary>
+            protected abstract void CollectBackdropProbes(List<Point> probes);
+
+            /// <summary>
+            /// 按尺具四周的实际背景重新决定刻度用深墨还是浅墨。
+            ///
+            /// 为什么要量尺身外面：尺身自己那层半透明底会把背景提亮（黑板上也会发灰），
+            /// 直接量尺身底下，尺子压在一张白纸上也量不出"白"来，刻度就还是浅色、照样看不见。
+            ///
+            /// 取样是异步的：抓屏要等一个垂直同步（十几毫秒），不能卡在拖动和书写的路上。
+            /// 结果回来以后才换色、才重画刻度（见 OnTickPaletteSampled）。连续拖动时按
+            /// GeometryTickProbeIntervalMs 攒着量，一次只让一个取样在飞。
+            /// </summary>
+            internal void RefreshTickPalette(bool force = false, bool waitForResult = false)
+            {
+                if (!force && Owner.IsGeometryTickSamplingSuspended) return;
+                if (tickPaletteSamplePending) return;
+
+                var now = DateTime.UtcNow;
+                if (!force && (now - tickPaletteSampleUtc).TotalMilliseconds < GeometryTickProbeIntervalMs) return;
+                tickPaletteSampleUtc = now;
+
+                //还没挂到窗口上（BuildVisualTree 里那一遍）拿不到屏幕坐标，先按黑板/白板设置给个初值
+                if (Shell == null || PresentationSource.FromVisual(Shell) == null)
+                {
+                    double guess;
+                    if (Owner.TryGetFallbackBackgroundBrightness(out guess)) ApplyBackdropBrightness(false, guess);
+                    return;
+                }
+
+                List<Point> screenPoints;
+                try
+                {
+                    var shellPoints = new List<Point>();
+                    CollectBackdropProbes(shellPoints);
+                    if (shellPoints.Count == 0) return;
+                    screenPoints = new List<Point>(shellPoints.Count);
+                    foreach (var shellPoint in shellPoints)
+                    {
+                        var world = WorldFromShell(shellPoint);
+                        screenPoints.Add(Owner.GeometryToolsOverlayCanvas.PointToScreen(world));
+                    }
+                }
+                catch
+                {
+                    //窗口正在销毁之类的时候 PointToScreen 会抛，取不到色就维持原样，别把尺具带崩
+                    Owner.RegisterGeometryTickProbeFailure();
+                    return;
+                }
+
+                if (waitForResult)
+                {
+                    //新建尺具那一下：等这十几毫秒，让第一帧就是对的颜色
+                    double brightness;
+                    var captured = Owner.TryCaptureToolBackgroundBrightness(screenPoints, out brightness);
+                    bool measured;
+                    if (TryResolveCapturedBrightness(captured, ref brightness, out measured))
+                    {
+                        ApplyBackdropBrightness(measured, brightness);
+                    }
+                    return;
+                }
+
+                tickPaletteSamplePending = true;
+                var version = ++tickPaletteSampleVersion;
+                Owner.RequestToolBackgroundBrightness(screenPoints,
+                    (captured, brightness) => OnTickPaletteSampled(version, captured, brightness));
+            }
+
+            /// <summary>
+            /// 某一次取样回来了（UI 线程）。过期或尺具已经关掉就丢掉；真换了颜色才重画刻度。
+            /// </summary>
+            private void OnTickPaletteSampled(int version, bool captured, double brightness)
+            {
+                tickPaletteSamplePending = false;
+                if (detached || version != tickPaletteSampleVersion) return;
+
+                bool measured;
+                if (!TryResolveCapturedBrightness(captured, ref brightness, out measured)) return;
+                if (ApplyBackdropBrightness(measured, brightness)) RebuildTicks();
+            }
+
+            /// <summary>
+            /// 抓屏结果 → 这一次该用的亮度。抓不到屏时：黑板显示着的话它的底色是准的；
+            /// 屏幕模式（桌面/PPT）拿不到就只能让第一次按黑白板设置猜，已经有颜色的维持原样。
+            /// </summary>
+            private bool TryResolveCapturedBrightness(bool captured, ref double brightness, out bool measured)
+            {
+                measured = captured;
+                if (captured) return true;
+
+                if (Owner.TryGetBoardBackdropBrightness(out brightness))
+                {
+                    measured = true;
+                    return true;
+                }
+                if (hasTickPalette) return false;
+                return Owner.TryGetFallbackBackgroundBrightness(out brightness);
+            }
+
+            /// <summary>
+            /// 按亮度定墨色（带迟滞），返回是否真的换了颜色。measured 表示这个亮度是量出来的
+            /// （屏幕像素或黑板底色都算），不是按黑白板设置猜的。
+            /// </summary>
+            private bool ApplyBackdropBrightness(bool measured, double brightness)
+            {
+                var dark = brightness > GeometryTickBrightnessThreshold;
+                if (hasTickPalette)
+                {
+                    //迟滞：背景亮度正好卡在分界上时不要来回跳，否则刻度会在深/浅之间一直闪
+                    var delta = brightness - GeometryTickBrightnessThreshold;
+                    if (useDarkTicks && delta > -GeometryTickHysteresis) return false;
+                    if (!useDarkTicks && delta < GeometryTickHysteresis) return false;
+                }
+
+                //只有真量过背景才算“定过颜色”；按黑白板设置猜出来的不算，别让猜的初值走迟滞
+                if (measured) hasTickPalette = true;
+                if (useDarkTicks == dark) return false;
+                useDarkTicks = dark;
+                return true;
+            }
 
             /// <summary>摆到当前可见区中心。cascade 是同类型实例之间的错位量。</summary>
             internal abstract void PlaceAtVisibleCenter(Point cascade);
@@ -320,6 +474,31 @@ namespace InkCanvasPlus
                 var ax = AxisX;
                 var ay = AxisY;
                 return PivotWorld + ax * local.X + ay * local.Y;
+            }
+
+            /// <summary>
+            /// 尺具本体坐标（相对 Shell 左上角，含旋转）→ 覆盖层坐标。
+            /// 采背景时用这个算探测点，不依赖 PointToScreen 的布局位置 ——
+            /// 拖动中刚改过 Canvas.Left/Top、布局还没跑，沿布局算的话探测点会落在上一帧的位置上。
+            /// </summary>
+            protected Point WorldFromShell(Point shellLocal)
+            {
+                var pivot = PivotLocal;
+                return WorldFromLocal(new Point(shellLocal.X - pivot.X, shellLocal.Y - pivot.Y));
+            }
+
+            /// <summary>
+            /// 把探测范围裁成中间不超过 GeometryTickProbeSpan 的一小段。抓屏用的位图就是把
+            /// 探测点圈起来那么大，一把斜着放的长尺子不封顶会一次抓出十几兆的位图；
+            /// 量中间这一小段也就够代表尺子底下那层背景了。
+            /// </summary>
+            protected static void LimitProbeSpan(ref double lo, ref double hi)
+            {
+                var span = hi - lo;
+                if (span <= GeometryTickProbeSpan) return;
+                var mid = (lo + hi) / 2.0;
+                lo = mid - (GeometryTickProbeSpan / 2.0);
+                hi = mid + (GeometryTickProbeSpan / 2.0);
             }
 
             protected void ApplyTransform()
@@ -409,12 +588,17 @@ namespace InkCanvasPlus
                 Host.Children.Add(Shell);
                 Owner.GeometryToolsOverlayCanvas.Children.Add(Host);
                 PlaceAtVisibleCenter(cascade);
+                //落位之后按它真正的背景取一次色：造视觉树那一遍还没挂到窗口上，只能按黑白板设置猜。
+                //这里等结果（waitForResult），第一帧就得是对的颜色，不然会先闪一下再变
+                RefreshTickPalette(true, true);
                 RebuildTicks();
             }
 
             /// <summary>从覆盖层上摘掉自己。</summary>
             internal void Detach()
             {
+                detached = true;
+                tickPaletteSampleVersion++;
                 Shell.ReleaseMouseCapture();
                 Host.Children.Clear();
                 Owner.GeometryToolsOverlayCanvas.Children.Remove(Host);
@@ -605,6 +789,9 @@ namespace InkCanvasPlus
             {
                 if (_ticks == null) return;
 
+                //先按现在的墨色画。取样是异步的（抓屏要等一个垂直同步），颜色真变了会自己重画
+                RefreshTickPalette();
+
                 //壳宽是这里唯一的同步点，跟三角尺/量角器一样。只改刻度画布的宽度是不够的：
                 //中间那一列的格位还是老宽度，画布整个溢出格位（Canvas 不裁子元素，所以刻度看起来
                 //一直长出去），而右端那截深色条和两个把柄留在原地 —— 就是"刻度长出来了、尺子没变长"。
@@ -617,7 +804,7 @@ namespace InkCanvasPlus
                 _ticks.Height = height;
                 _ticks.Children.Clear();
 
-                var brush = Owner.GeometryToolTickBrush;
+                var brush = TickBrush;
                 var centerY = height / 2.0;
                 _ticks.Children.Add(new Line { X1 = 0, Y1 = 2, X2 = width, Y2 = 2, Stroke = brush, StrokeThickness = 1 });
                 _ticks.Children.Add(new Line { X1 = 0, Y1 = height - 2, X2 = width, Y2 = height - 2, Stroke = brush, StrokeThickness = 1 });
@@ -661,6 +848,28 @@ namespace InkCanvasPlus
                     WpfCanvas.SetLeft(label, x + 3);
                     WpfCanvas.SetTop(label, centerY - 8);
                     _ticks.Children.Add(label);
+                }
+            }
+
+            protected override void CollectBackdropProbes(List<Point> probes)
+            {
+                //刻度在上下两条边上，就量这两条边外侧。尺子可以拉得比屏幕长得多，只量看得见的那一段：
+                //屏幕外的探测点也采不到，白白占一轮循环
+                var left = GeometryRulerTickLeftInset;
+                var right = Math.Max(left, Width - GeometryRulerTickRightInset);
+                if (TryGetVisibleAxisBounds(out var visibleMin, out var visibleMax))
+                {
+                    //LocalFromWorld 给的是以旋转中心为原点的坐标；直尺的旋转中心在左端中点，X 正好从尺子左端算起
+                    left = Clamp(visibleMin.X, left, right);
+                    right = Clamp(visibleMax.X, left, right);
+                }
+                LimitProbeSpan(ref left, ref right);
+
+                var step = Math.Max(24.0, (right - left) / 16.0);
+                for (var x = left; x <= right; x += step)
+                {
+                    probes.Add(new Point(x, -GeometryTickProbeOffset));
+                    probes.Add(new Point(x, GeometryRulerHeight + GeometryTickProbeOffset));
                 }
             }
 
@@ -935,7 +1144,7 @@ namespace InkCanvasPlus
                 _polygon = new Polygon
                 {
                     Fill = GeometryTriangleFillBrush,
-                    Stroke = GeometryToolOutlineBrush,
+                    Stroke = OutlineBrush,
                     StrokeThickness = 2,
                 };
                 _canvas.Children.Add(_polygon);
@@ -988,6 +1197,9 @@ namespace InkCanvasPlus
             internal override void RebuildTicks()
             {
                 if (_canvas == null) return;
+                //先按现在的墨色画（轮廓随刻度一起反色）。取样是异步的，颜色变了会自己重画
+                RefreshTickPalette();
+                _polygon.Stroke = OutlineBrush;
                 var a = PivotLocal;
                 var b = new Point(a.X + LegX, a.Y);
                 var c = new Point(a.X, a.Y + LegY);
@@ -1008,12 +1220,35 @@ namespace InkCanvasPlus
                 ApplyTransform();
             }
 
+            protected override void CollectBackdropProbes(List<Point> probes)
+            {
+                //两条直角边外侧各量一排。三角尺的壳子是透明的，边外侧那一条也就是背景本身
+                var a = PivotLocal;
+                var fromX = a.X + 30.0;
+                var toX = a.X + LegX - 12;
+                LimitProbeSpan(ref fromX, ref toX);
+                var stepX = Math.Max(24.0, (toX - fromX) / 14.0);
+                for (var x = fromX; x <= toX; x += stepX)
+                {
+                    probes.Add(new Point(x, a.Y - GeometryTickProbeOffset));
+                }
+
+                var fromY = a.Y + 30.0;
+                var toY = a.Y + LegY - 12;
+                LimitProbeSpan(ref fromY, ref toY);
+                var stepY = Math.Max(24.0, (toY - fromY) / 14.0);
+                for (var y = fromY; y <= toY; y += stepY)
+                {
+                    probes.Add(new Point(a.X - GeometryTickProbeOffset, y));
+                }
+            }
+
             private void UpdateTicks(Point a)
             {
                 _ticks.Children.Clear();
                 _ticks.Width = _canvas.Width;
                 _ticks.Height = _canvas.Height;
-                var brush = Owner.GeometryToolSubtleTickBrush;
+                var brush = SubtleTickBrush;
                 DrawLegTicks(true, a, brush);
                 DrawLegTicks(false, a, brush);
             }
@@ -1352,7 +1587,7 @@ namespace InkCanvasPlus
                 _fill = new Path
                 {
                     Fill = GeometryProtractorFillBrush,
-                    Stroke = GeometryToolOutlineBrush,
+                    Stroke = OutlineBrush,
                     StrokeThickness = 2,
                 };
                 _canvas.Children.Add(_fill);
@@ -1425,6 +1660,9 @@ namespace InkCanvasPlus
             internal override void RebuildTicks()
             {
                 if (_canvas == null) return;
+                //先按现在的墨色画（轮廓随刻度一起反色）。取样是异步的，颜色变了会自己重画
+                RefreshTickPalette();
+                _fill.Stroke = OutlineBrush;
                 Radius = Clamp(Radius, GeometryProtractorMinRadius, GeometryProtractorMaxRadius);
                 var width = Radius * 2 + GeometryProtractorPadding * 2;
                 var height = Radius + GeometryProtractorPadding + 56;
@@ -1461,11 +1699,25 @@ namespace InkCanvasPlus
                 ApplyTransform();
             }
 
+            protected override void CollectBackdropProbes(List<Point> probes)
+            {
+                //量弧外侧那一圈。两头各让开几度：0°/180° 附近有缩放把柄和旋转把柄，别采到它们身上
+                var center = PivotLocal;
+                var radius = Radius + GeometryTickProbeOffset;
+                for (var deg = 8; deg <= 172; deg += 8)
+                {
+                    var radians = Math.PI - deg * Math.PI / 180.0;
+                    probes.Add(new Point(
+                        center.X + Math.Cos(radians) * radius,
+                        center.Y - Math.Sin(radians) * radius));
+                }
+            }
+
             private void UpdateTicks(Point center, double radius)
             {
                 _ticks.Children.Clear();
-                var tickBrush = Owner.GeometryToolSubtleTickBrush;
-                var textBrush = Owner.GeometryToolTickBrush;
+                var tickBrush = SubtleTickBrush;
+                var textBrush = TickBrush;
                 _ticks.Children.Add(new Line { X1 = center.X - radius, Y1 = center.Y, X2 = center.X + radius, Y2 = center.Y, Stroke = tickBrush, StrokeThickness = 2 });
                 for (var deg = 0; deg <= 180; deg++)
                 {

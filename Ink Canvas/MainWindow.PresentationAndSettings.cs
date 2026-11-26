@@ -1057,6 +1057,9 @@ namespace InkCanvasPlus
                     { }
 
                     PptNavigationTextBlock.Text = $"{Wn.View.CurrentShowPosition}/{Wn.Presentation.Slides.Count}";
+
+                    //换了一页就是换了尺具底下那层背景，等 PowerPoint 把新幻灯片画出来再取一次色
+                    ScheduleGeometryTickResample(300);
                 });
                 previousSlideID = Wn.View.CurrentShowPosition;
 
